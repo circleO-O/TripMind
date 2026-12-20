@@ -1,0 +1,7 @@
+# 流程：LangGraph。LLM / 氣象 / Google API 皆用標準函式庫 HTTP 呼叫，不需額外 SDK。
+langgraph>=1.0
+# 網頁介面：
+streamlit>=1.40
+folium>=0.17
+streamlit-folium>=0.22
+reportlab>=4.0
