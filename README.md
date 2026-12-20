@@ -1,97 +1,112 @@
 # TripMind：多代理人旅遊規劃助手
 
-> 繳交標題：**（學號）（系級）（姓名） 多代理人旅遊規劃助手 TripMind**
-> 提案原文：[`期末專案發想：多代理人旅遊規劃助手.md`](期末專案發想：多代理人旅遊規劃助手.md)　架構圖與設計系統：[`docs/architecture.md`](docs/architecture.md)
+## 簡介
 
-使用者用一句話描述需求，6 個專職 Agent 分工：查天氣、找真實地點、排路線、算預算，最後由「審核 Agent」檢查，不合理就帶著原因退回重排（最多 3 輪），通過後才輸出逐日行程。
+TripMind 是一個由多個 LLM Agent 分工合作的旅遊規劃系統。使用者只要用一句話或填一張表單，說明想去哪裡、幾天、幾個人、預算多少、怎麼去、喜歡什麼，系統就會自動查天氣、找真實存在的景點餐廳與飯店、排出每天的路線、算出每人預算，最後產出一份可以直接照著走的逐日行程。
 
-## 與提案的對應
+行程排好後，系統不會直接交差：**審核 Agent** 會檢查有沒有排進公休的店、雨天是否排了太多戶外景點、回程會不會來不及、有沒有超出預算，有問題就帶著原因退回，由協調者調整限制後重新排程（最多 3 輪）。使用者也可以像聊天一樣修改行程（「第一天晚餐想吃牛肉麵」）或提問（「第二天早餐幾點？」）。
 
-| 提案要求 | 實作 | 位置 |
-| --- | --- | --- |
-| Python | ✓ | — |
-| LLM + Function / Tool Calling + JSON 結構化輸出 | 天氣、景點兩個 Agent 由 LLM 透過 **Tool Calling** 決定如何呼叫工具；需求解析用原生 **JSON mode**。支援 Gemini（已實測）、Claude、OpenAI（後兩者依官方格式撰寫，**未實測**） | `llm.py`、`agents/weather_agent.py`、`agents/places_agent.py` |
-| LangGraph（節點、平行、條件分支、退回迴圈） | ✓ `parse → (weather ‖ places) → schedule → budget → critic ⟲ feedback`，多輪修改從 `schedule` 進入 | `pipeline.py` |
-| 6 個 Agent、各自專屬工具 | ✓ | `agents/`、`tools/` |
-| 氣象署 API / Google Places / Google 路線 API | ✓ 皆已用真實 key 實測 | `tools/` |
-| Streamlit + Folium：聊天框、行程卡片、地圖標記、Agent 執行紀錄 | ✓ | `app.py`、`tripmind/ui.py` |
-| 行程匯出、下載、分享 | Markdown + 可分享的單檔 HTML | `export.py` |
-| 多輪修改只重排受影響部分 | ✓ | `pipeline.revise_trip` |
-| FastAPI（可選） | 未做 | — |
-| GitHub | 尚未 `git init`（見待辦） | — |
+**使用情境範例**
 
-## 預算怎麼算（請知道哪些是估的）
+> 輸入：「12 月中想跟朋友去台南兩天一夜，從台北搭高鐵，預算一人 5000，喜歡小吃跟古蹟，不想太趕。」
+>
+> 輸出：逐日時間軸（每站的營業時間、停留時間、費用、與上一站的移動時間）、標好編號的地圖、每人預算明細（高鐵、住宿、餐飲、門票、市區交通）、當天天氣、雨天備案，以及完整的 Agent 執行紀錄。
 
-| 項目 | 來源 | 可信度 |
-| --- | --- | --- |
-| 城際交通 | 依你說的**交通方式**：高鐵／火車／客運有票價；自駕、騎車不計票價（油資過路費停車費**未計入**，備註會寫）；人在當地沒有這項。**沒說怎麼去、或搭大眾運輸卻沒說出發地，系統會先追問** | 票價為估算值：高鐵以內建表（台北→台南 1,350）或距離粗估；火車約高鐵 55%、客運約 35%，皆未計折扣 |
-| 住宿 | 有 Google＋LLM：從真實飯店中由 LLM 挑一間並估平日雙人房價；否則依等級估價（舒適 3200／標準 2000／平價 1200 每間每晚） | LLM 估價，非訂房價 |
-| 餐飲 | Google 價位等級；沒有時粗估（小吃/咖啡 160、其他 200） | 粗估 |
-| 景點門票 | 離線資料有概略票價；Google 查不到票價時，**請 Gemini（或其他 LLM）估成人票價**，免費回 0、沒把握回 null（不猜） | LLM 估算；畫面只顯示價格，預算卡有一行「部分價格為估算」備註；null 的景點標「票價未知」並在備註列出，不當成 0 |
-| 市區交通 | 計程車費公式（85＋26/km）分攤；自駕不計 | 粗估 |
+**運作流程**
 
-## 快速開始
+1. **解析需求**：從表單或文字取得目的地、日期、人數、預算、交通方式與偏好，缺資訊會追問。
+2. **查資料**：天氣（中央氣象署）與地點、飯店（Google Places）並行查詢，只收錄工具查得到的真實地點。
+3. **排程**：依距離排序、檢查營業時間，並用 Google Routes 計算移動時間。
+4. **算預算**：依交通方式分項計算，估算值會標示，查不到的標「未知」。
+5. **審核**：通過才輸出；不通過就退回調整後重排。
+6. **多輪對話**：行程排好後可繼續修改與提問，只重排受影響的那一天。
 
-```bash
-cd TripMind
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-streamlit run app.py                 # 網頁介面：首頁右側表單填條件，或用一句話描述（網址加 ?demo=1 會自動載入範例）
-python main.py "12 月中想跟朋友去台南兩天一夜，從台北搭高鐵，預算一人 5000，喜歡小吃跟古蹟，不想太趕。" -i
-python -m unittest discover -s tests # 17 個測試（一律走離線模式，不打任何 API）
-```
+### 解決什麼問題
+單純問聊天機器人，行程容易有編造的店家、排進沒營業的時段、忽略預算。TripMind 的作法是：**LLM 只負責理解與判斷，事實一律來自工具**（Google Maps、中央氣象署），再由審核 Agent 把關。
 
-**不設任何 key 也能跑完整流程**（離線示範模式：模擬天氣、內建台南資料、規則式解析）。複製 `.env.example` 成 `.env` 填入即可啟用真實服務：
-
-| 變數 | 效果 |
+### 主要功能
+| 功能 | 說明 |
 | --- | --- |
-| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`（依序擇一） | Tool Calling、需求解析、行程摘要；失敗或沒設時自動退回規則式 |
-| `CWA_API_KEY` | 中央氣象署未來一週預報（每個城市取市中心一個行政區） |
-| `GOOGLE_MAPS_API_KEY` | Places API (New) 找景點餐廳、Routes API 算移動時間，並**解鎖任意城市** |
+| 條件表單／一句話輸入 | 目的地、日期、人數、每人預算（滑桿）、交通方式、偏好；缺資訊會追問 |
+| 天氣預報 | 中央氣象署未來一週預報；降雨機率 ≥ 60% 視為雨天，排程優先室內 |
+| 真實地點與路線 | Google Places 找景點、餐廳；Routes 算移動時間；每站可展開看營業時間、評分，並可連到 Google 地圖 |
+| AI 選飯店並標價 | 從真實飯店中由 LLM 依預算挑一間並估房價；超支時降級到備選飯店 |
+| 誠實的預算 | 依交通方式計算城際交通、住宿、餐飲、門票、市區交通；估算值會標示，查不到的標「未知」不當成 0 |
+| 審核與退回 | 七種規則（公休、時間重疊、雨天戶外、太趕、太晚返程、地點太少、超支），不通過就調整限制後重排 |
+| 多輪修改與問答 | 直接說「第一天晚餐想吃牛肉麵」，只重排受影響的那一天；也能問「第二天早餐幾點？」 |
+| 匯出 | 分享用 HTML、Markdown、完整行程 PDF、每天各一份 PDF |
 
-畫面左側欄會即時標示各資料來源是「真實」還是「模擬」。
-
-## 專案結構
+### 架構與技術
+- **流程**：LangGraph 狀態圖 `parse → (weather ‖ places+hotel) → validate → schedule → budget → critic ⟲ feedback`。
+- **Agent 與工具**：協調者 Planner、天氣、景點美食、住宿、交通排程、預算、審核；工具有 `get_weather`、`search_places`、`search_hotels`、`get_travel_time`、`calc_budget`、`check_rules`。
+- **LLM**：Gemini（已實測）；程式也支援 Anthropic、OpenAI（依官方格式撰寫，**尚未實測**），依有設定的 API key 自動選用。
+- **前端**：Streamlit ＋ Folium。**外部資料**：Google Places／Routes API、中央氣象署開放資料。
+- 所有 HTTP 呼叫皆用標準函式庫，不依賴各家 SDK。
 
 ```
 TripMind/
 ├── app.py                  Streamlit 前端
-├── main.py                 CLI（含多輪修改 -i）
-├── .streamlit/config.toml  主題色
+├── main.py                 命令列介面（含多輪修改 -i）
 ├── tripmind/
 │   ├── pipeline.py         LangGraph 流程
-│   ├── state.py            共用行程狀態
-│   ├── ui.py               前端設計系統（CSS + HTML 元件，也用於分享頁）
-│   ├── llm.py              Anthropic / OpenAI / Gemini：文字、JSON、Tool Calling
-│   ├── agents/             planner / weather / places / scheduler / budget / critic
-│   ├── tools/              get_weather / search_places / get_travel_time / calc_budget / check_rules
-│   ├── data/tainan.json    離線示範資料
-│   └── export.py           Markdown / HTML 匯出
-├── tests/test_tripmind.py
-└── docs/architecture.md
+│   ├── agents/             planner / weather / places / hotel / scheduler / budget / critic / revision
+│   ├── tools/              weather / places / travel / budget / rules
+│   ├── llm.py              Gemini / Anthropic / OpenAI：文字、JSON、Tool Calling
+│   ├── ui.py  pdf.py  export.py
+│   └── data/tainan.json    離線示範資料（約 20 個台南地點）
+├── tests/                  44 個單元與整合測試（離線執行，不打任何 API）
+└── docs/                   架構圖、設計筆記
 ```
 
-## 設計取捨與已知限制
+## 部署
 
-- **哪些地方用 LLM、哪些不用**：天氣與景點查詢由 LLM 決定怎麼呼叫工具（可從 Agent 紀錄看到每次 `🔧 tool call`）；排程順序、預算加總、規則審核刻意用確定性程式，因為算術與「是否營業」不該交給會幻覺的模型。工具的 `area` 參數固定為使用者目的地，模型改不了。
-- **平行**：提案圖畫四個 Agent 平行，實作只有天氣與景點平行，排程與預算因資料相依必須循序。
-- **LLM 工具呼叫偶爾失敗**：曾在一次執行中遇到間歇性 HTTP 錯誤，已加入退避重試（429/5xx），並在失敗時退回直接呼叫工具，行程不受影響；連跑 4 次未再失敗，但樣本小，不保證。
-- **Google Routes API 配額**：曾遇到每日配額用完（429 per day）。現在會立刻改用距離估算，並在 Agent 紀錄標明「Routes API 0 次、估算 N 次」；估算的移動時間比實際略粗。
-- **氣象署只涵蓋未來一週**，超出範圍的日期用模擬資料並在紀錄標明；每個城市只取一個代表行政區。
-- **離線資料只有台南**，座標／營業時間／價格為概略值。有 Google key 時任何城市皆可嘗試：車站、高鐵站用搜尋取得（距離城市車站 > 35 km 視為沒有高鐵）；**住宿由住宿 Agent 從 Google 查到的真實飯店挑一間、房價為 LLM 估算（超支時降級到較便宜的備選飯店）；沒有 LLM 或查不到飯店時，退回車站周邊的等級估價**（舒適 3200／標準 2000／平價 1200 每間每晚）；高鐵票價用直線距離粗估。
-- **Google 資料品質**：已過濾歇業、住宿、評論數 < 20、店名含「營業時間」雜訊者；沒有營業時間資料的店家用預設時段。備註欄多為地址（Google 沒提供簡介時）。
-- **對話式修改與問答**（`agents/revision_agent.py`）：有 LLM 時，把「目前行程＋天氣＋預算＋尚未使用的候選地點＋最近對話」交給 LLM 理解，所以能回答問題（「第二天早餐幾點？」「一個人大概多少錢？」）、聽懂口語與指代（「那改成火鍋好了」）。LLM **只回結構化指令**（改哪天哪餐、想要什麼關鍵字），不能直接寫行程；搜尋真實地點、營業時間檢查、重排、審核仍由程式做，避免它編造店家。沒有 LLM 時退回規則式解析（支援「第一天晚餐想吃牛排」「第二天下午換成咖啡廳」這類句型）。
-- **修改的副作用**：重排是以「整天」為單位，且路線用最近鄰排序，所以改一個時段時，同一天其他停留點偶爾會跟著變動；回覆會明說「另外連動調整了…」。其他天不會動。
-- **使用者明確指定的優先於省錢手段**：指定要吃牛排就不會被「每餐上限」排擠；若因此超支，回覆會直接提醒超出多少。
-- **表單 vs 一句話**：首頁表單（目的地、起訖日期、人數、預算、交通、偏好）直接產生結構化需求，不經過文字解析；排好後可在側欄「調整行程條件」改條件重排，或用對話框說「第二天下午換咖啡廳」做局部修改。表單沒有「節奏」欄位。
-- **天數與地點數量**：離線資料只有台南約 20 個地點，排超過 3 天會排不滿，審核會標示「候選地點不足」並把警告列在行程上方；有 Google key 就沒有這個限制。
-- 預設日期：只說「12 月中」取該段的第一個週六；日期已過則排明年（皆列在畫面的「假設」）。
-- 前端已用無頭 Chrome 截圖檢查桌機與手機寬度，但**未在真實手機或 Safari／Firefox 驗證**。字型從 Google Fonts 載入，離線時退回系統字型。
+### 需求
+開發環境為 Python 3.14；建議 3.11 以上。
 
-## 繳交前待辦
-- [ ] 標題填入學號／系級／姓名
-- [ ] `git init` 並確認 `.env` 沒被加入（`.gitignore` 已排除）
-- [ ] 展示前確認各 API key 額度；課程結束後刪除 key
-- [ ] 錄 demo：一句話 → 審核退回（超支→降級住宿）→ 通過 → 「第二天下午換咖啡廳」
+### 本機執行
+```bash
+git clone https://github.com/circleO-O/TripMind.git
+cd TripMind
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env          # 視需要填入 API key（見下表）
+streamlit run app.py          # 開啟 http://localhost:8501（網址加 ?demo=1 會載入範例）
+```
+其他用法：
+```bash
+python main.py "12 月中想跟朋友去台南兩天一夜，從台北搭高鐵，預算一人 5000，喜歡小吃跟古蹟。" -i
+python -m unittest discover -s tests      # 跑測試
+```
 
-- **PDF 匯出**：`tripmind/pdf.py`（reportlab）。完整行程一份、每天各一份；內附並嵌入 Noto Sans TC（SIL OFL，`tripmind/assets/fonts/`，約 12 MB）確保中文在任何裝置正常顯示。
+### API key
+全部選填。**不設任何 key 也能跑完整流程**（離線示範模式：模擬天氣、內建台南資料、規則式解析），要啟用真實服務再填：
+
+| 變數 | 用途 | 取得 |
+| --- | --- | --- |
+| `GEMINI_API_KEY`（或 `ANTHROPIC_API_KEY`／`OPENAI_API_KEY`，依序擇一） | Tool Calling、需求解析、選飯店、估價、多輪修改 | Google AI Studio 等 |
+| `CWA_API_KEY` | 中央氣象署未來一週預報 | https://opendata.cwa.gov.tw/ |
+| `GOOGLE_MAPS_API_KEY` | Places API (New) 找地點、Routes API 算路程；有了才能查**任意城市** | Google Cloud 需啟用 Places API (New) 與 Routes API |
+
+畫面左側欄會標示每個資料來源目前是真實或模擬。`.env` 已被 `.gitignore` 排除，**請勿把 key 提交到倉庫**。
+
+### 部署到 Streamlit Community Cloud（免費）
+1. 把專案推到 GitHub（`.env` 不要提交）。
+2. 到 https://share.streamlit.io 以 GitHub 帳號登入，按 **Create app**。
+3. 選倉庫與分支，**Main file path** 填 `app.py`。
+4. 在 **Advanced settings** 選 Python 版本（建議 3.11 或 3.12），並在 **Secrets** 貼上：
+   ```toml
+   GEMINI_API_KEY = "..."
+   CWA_API_KEY = "..."
+   GOOGLE_MAPS_API_KEY = "..."
+   ```
+   程式透過環境變數讀取 key；Streamlit Cloud 會把最上層的 Secrets 設為環境變數（部署後請看左側欄的資料來源，確認顯示為「真實」而非「模擬」）。
+5. 按 **Deploy**，等它安裝 `requirements.txt` 後即可使用。
+
+注意事項：
+- 公開的 app 任何人都能使用，會消耗你的 Gemini 與 Google 額度；請在 Google Cloud 設定預算警示或用量上限。Routes API 額度用完時，系統會自動改用距離估算並在 Agent 紀錄標明。
+- 免費方案的私有 app 數量有限制；要讓他人直接開啟，通常需設為公開。
+- 閒置一段時間後 app 可能休眠，重新開啟需稍等。
+- 課程結束後請刪除 app，並停用或更換所有 API key。
+
+### 已知限制（摘要）
+房價、部分門票與餐費為估算值；離線資料只有台南（超過 3 天會排不滿）；氣象署預報只涵蓋約 7 天；Anthropic／OpenAI 路徑未實測。完整說明見 [`docs/design-notes.md`](docs/design-notes.md)。
